@@ -85,6 +85,41 @@
     (/ (* amount (var-get fee-percentage)) u100)
 )
 
+(define-private (has-permission
+        (lockbox-id uint)
+        (user principal)
+        (permission uint)
+    )
+    (let (
+            (lockbox (map-get? lockboxes { id: lockbox-id }))
+            (delegation (map-get? lockbox-delegations {
+                lockbox-id: lockbox-id,
+                delegate: user,
+            }))
+            (current-height burn-block-height)
+        )
+        (match lockbox
+            some-lockbox (or
+                (is-eq user (get owner some-lockbox))
+                (match delegation
+                    some-delegation (and
+                        (get is-active some-delegation)
+                        (> (bit-and (get permissions some-delegation) permission)
+                            u0
+                        )
+                        (match (get expires-height some-delegation)
+                            some-expiry (< current-height some-expiry)
+                            true
+                        )
+                    )
+                    false
+                )
+            )
+            false
+        )
+    )
+)
+
 ;; Public Functions
 (define-public (create-lockbox
         (name (string-ascii 50))
@@ -168,6 +203,9 @@
     )
     (let ((lockbox (unwrap! (map-get? lockboxes { id: lockbox-id }) ERR_LOCKBOX_NOT_FOUND)))
         (asserts! (get is-active lockbox) ERR_LOCKBOX_LOCKED)
+        (asserts! (has-permission lockbox-id tx-sender PERMISSION_DEPOSIT)
+            ERR_NOT_AUTHORIZED
+        )
         (asserts!
             (is-ok (stx-transfer? amount tx-sender (as-contract tx-sender)))
             ERR_INSUFFICIENT_FUNDS
@@ -190,7 +228,9 @@
             (current-height burn-block-height)
         )
         (asserts! (get is-active lockbox) ERR_LOCKBOX_LOCKED)
-        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts! (has-permission lockbox-id tx-sender PERMISSION_WITHDRAW)
+            ERR_NOT_AUTHORIZED
+        )
         (asserts! (>= current-height (get unlock-height lockbox))
             ERR_LOCKBOX_LOCKED
         )
@@ -386,7 +426,14 @@
 (define-constant ERR_INSUFFICIENT_SIGNATURES (err u110))
 (define-constant ERR_RECOVERY_ALREADY_INITIATED (err u111))
 (define-constant ERR_RECOVERY_PERIOD_NOT_PASSED (err u112))
+(define-constant ERR_INVALID_DELEGATION (err u113))
+(define-constant ERR_DELEGATION_EXISTS (err u114))
+(define-constant ERR_DELEGATION_NOT_FOUND (err u115))
 (define-constant RECOVERY_DELAY u1008)
+
+(define-constant PERMISSION_DEPOSIT u1)
+(define-constant PERMISSION_WITHDRAW u2)
+(define-constant PERMISSION_MANAGE u4)
 
 (define-map recovery-configs
     { lockbox-id: uint }
@@ -406,6 +453,19 @@
         signatures: (list 5 principal),
         is-active: bool,
         target-amount: uint,
+    }
+)
+
+(define-map lockbox-delegations
+    {
+        lockbox-id: uint,
+        delegate: principal,
+    }
+    {
+        permissions: uint,
+        granted-height: uint,
+        expires-height: (optional uint),
+        is-active: bool,
     }
 )
 
@@ -574,4 +634,103 @@
             ),
         })
     )
+)
+
+(define-public (delegate-permissions
+        (lockbox-id uint)
+        (delegate principal)
+        (permissions uint)
+        (expires-height (optional uint))
+    )
+    (let ((lockbox (unwrap! (map-get? lockboxes { id: lockbox-id }) ERR_LOCKBOX_NOT_FOUND)))
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts! (> permissions u0) ERR_INVALID_DELEGATION)
+        (asserts! (<= permissions u7) ERR_INVALID_DELEGATION)
+        (asserts!
+            (is-none (map-get? lockbox-delegations {
+                lockbox-id: lockbox-id,
+                delegate: delegate,
+            }))
+            ERR_DELEGATION_EXISTS
+        )
+        (map-set lockbox-delegations {
+            lockbox-id: lockbox-id,
+            delegate: delegate,
+        } {
+            permissions: permissions,
+            granted-height: burn-block-height,
+            expires-height: expires-height,
+            is-active: true,
+        })
+        (ok true)
+    )
+)
+
+(define-public (revoke-delegation
+        (lockbox-id uint)
+        (delegate principal)
+    )
+    (let ((lockbox (unwrap! (map-get? lockboxes { id: lockbox-id }) ERR_LOCKBOX_NOT_FOUND)))
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts!
+            (is-some (map-get? lockbox-delegations {
+                lockbox-id: lockbox-id,
+                delegate: delegate,
+            }))
+            ERR_DELEGATION_NOT_FOUND
+        )
+        (map-delete lockbox-delegations {
+            lockbox-id: lockbox-id,
+            delegate: delegate,
+        })
+        (ok true)
+    )
+)
+
+(define-public (update-delegation-permissions
+        (lockbox-id uint)
+        (delegate principal)
+        (new-permissions uint)
+    )
+    (let (
+            (lockbox (unwrap! (map-get? lockboxes { id: lockbox-id })
+                ERR_LOCKBOX_NOT_FOUND
+            ))
+            (delegation (unwrap!
+                (map-get? lockbox-delegations {
+                    lockbox-id: lockbox-id,
+                    delegate: delegate,
+                })
+                ERR_DELEGATION_NOT_FOUND
+            ))
+        )
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts! (> new-permissions u0) ERR_INVALID_DELEGATION)
+        (asserts! (<= new-permissions u7) ERR_INVALID_DELEGATION)
+        (map-set lockbox-delegations {
+            lockbox-id: lockbox-id,
+            delegate: delegate,
+        }
+            (merge delegation { permissions: new-permissions })
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (get-delegation-info
+        (lockbox-id uint)
+        (delegate principal)
+    )
+    (map-get? lockbox-delegations {
+        lockbox-id: lockbox-id,
+        delegate: delegate,
+    })
+)
+
+(define-read-only (has-delegation-permission
+        (lockbox-id uint)
+        (delegate principal)
+        (permission uint)
+    )
+    (ok (has-permission lockbox-id delegate permission))
 )
