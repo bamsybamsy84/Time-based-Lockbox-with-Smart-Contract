@@ -73,6 +73,11 @@
     { can-access: bool }
 )
 
+(define-map owner-activity
+    { owner: principal }
+    { last-activity-height: uint }
+)
+
 ;; Private Functions
 (define-private (validate-duration (duration uint))
     (and
@@ -83,6 +88,10 @@
 
 (define-private (calculate-fee (amount uint))
     (/ (* amount (var-get fee-percentage)) u100)
+)
+
+(define-private (update-owner-activity (owner principal))
+    (map-set owner-activity { owner: owner } { last-activity-height: burn-block-height })
 )
 
 (define-private (has-permission
@@ -134,6 +143,7 @@
         )
         (asserts! (validate-duration duration) ERR_INVALID_DURATION)
         (try! (stx-transfer? (calculate-fee u1000000) tx-sender CONTRACT_OWNER))
+        (update-owner-activity tx-sender)
         (map-set lockboxes { id: new-id } {
             owner: tx-sender,
             name: name,
@@ -155,6 +165,7 @@
     )
     (let ((lockbox (unwrap! (map-get? lockboxes { id: lockbox-id }) ERR_LOCKBOX_NOT_FOUND)))
         (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (update-owner-activity tx-sender)
         (ok (map-set authorized-users {
             lockbox-id: lockbox-id,
             user: user,
@@ -429,7 +440,12 @@
 (define-constant ERR_INVALID_DELEGATION (err u113))
 (define-constant ERR_DELEGATION_EXISTS (err u114))
 (define-constant ERR_DELEGATION_NOT_FOUND (err u115))
+(define-constant ERR_INHERITANCE_EXISTS (err u116))
+(define-constant ERR_INHERITANCE_NOT_FOUND (err u117))
+(define-constant ERR_OWNER_STILL_ACTIVE (err u118))
+(define-constant ERR_INACTIVITY_PERIOD_NOT_MET (err u119))
 (define-constant RECOVERY_DELAY u1008)
+(define-constant MINIMUM_INACTIVITY_PERIOD u26280)
 
 (define-constant PERMISSION_DEPOSIT u1)
 (define-constant PERMISSION_WITHDRAW u2)
@@ -466,6 +482,17 @@
         granted-height: uint,
         expires-height: (optional uint),
         is-active: bool,
+    }
+)
+
+(define-map inheritance-configs
+    { lockbox-id: uint }
+    {
+        beneficiary: principal,
+        inactivity-period: uint,
+        last-activity-height: uint,
+        inheritance-percentage: uint,
+        is-enabled: bool,
     }
 )
 
@@ -733,4 +760,429 @@
         (permission uint)
     )
     (ok (has-permission lockbox-id delegate permission))
+)
+
+(define-public (setup-inheritance
+        (lockbox-id uint)
+        (beneficiary principal)
+        (inactivity-period uint)
+        (inheritance-percentage uint)
+    )
+    (let ((lockbox (unwrap! (map-get? lockboxes { id: lockbox-id }) ERR_LOCKBOX_NOT_FOUND)))
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts! (>= inactivity-period MINIMUM_INACTIVITY_PERIOD)
+            ERR_INVALID_DURATION
+        )
+        (asserts! (> inheritance-percentage u0) ERR_INVALID_DELEGATION)
+        (asserts! (<= inheritance-percentage u100) ERR_INVALID_DELEGATION)
+        (asserts!
+            (is-none (map-get? inheritance-configs { lockbox-id: lockbox-id }))
+            ERR_INHERITANCE_EXISTS
+        )
+        (update-owner-activity tx-sender)
+        (map-set inheritance-configs { lockbox-id: lockbox-id } {
+            beneficiary: beneficiary,
+            inactivity-period: inactivity-period,
+            last-activity-height: burn-block-height,
+            inheritance-percentage: inheritance-percentage,
+            is-enabled: true,
+        })
+        (ok true)
+    )
+)
+
+(define-public (update-inheritance-beneficiary
+        (lockbox-id uint)
+        (new-beneficiary principal)
+    )
+    (let (
+            (lockbox (unwrap! (map-get? lockboxes { id: lockbox-id })
+                ERR_LOCKBOX_NOT_FOUND
+            ))
+            (inheritance-config (unwrap! (map-get? inheritance-configs { lockbox-id: lockbox-id })
+                ERR_INHERITANCE_NOT_FOUND
+            ))
+        )
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts! (get is-enabled inheritance-config) ERR_INHERITANCE_NOT_FOUND)
+        (update-owner-activity tx-sender)
+        (map-set inheritance-configs { lockbox-id: lockbox-id }
+            (merge inheritance-config {
+                beneficiary: new-beneficiary,
+                last-activity-height: burn-block-height,
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (claim-inheritance (lockbox-id uint))
+    (let (
+            (lockbox (unwrap! (map-get? lockboxes { id: lockbox-id })
+                ERR_LOCKBOX_NOT_FOUND
+            ))
+            (inheritance-config (unwrap! (map-get? inheritance-configs { lockbox-id: lockbox-id })
+                ERR_INHERITANCE_NOT_FOUND
+            ))
+            (activity-record (map-get? owner-activity { owner: (get owner lockbox) }))
+            (current-height burn-block-height)
+            (last-activity (match activity-record
+                some-activity (get last-activity-height some-activity)
+                (get last-activity-height inheritance-config)
+            ))
+        )
+        (asserts! (get is-enabled inheritance-config) ERR_INHERITANCE_NOT_FOUND)
+        (asserts! (is-eq tx-sender (get beneficiary inheritance-config))
+            ERR_NOT_AUTHORIZED
+        )
+        (asserts!
+            (>= current-height
+                (+ last-activity (get inactivity-period inheritance-config))
+            )
+            ERR_INACTIVITY_PERIOD_NOT_MET
+        )
+        (let ((inheritance-amount (/
+                (* (get deposit-amount lockbox)
+                    (get inheritance-percentage inheritance-config)
+                )
+                u100
+            )))
+            (asserts! (> inheritance-amount u0) ERR_INSUFFICIENT_FUNDS)
+            (map-set lockboxes { id: lockbox-id }
+                (merge lockbox { deposit-amount: (- (get deposit-amount lockbox) inheritance-amount) })
+            )
+            (as-contract (stx-transfer? inheritance-amount tx-sender
+                (get beneficiary inheritance-config)
+            ))
+        )
+    )
+)
+
+(define-public (disable-inheritance (lockbox-id uint))
+    (let (
+            (lockbox (unwrap! (map-get? lockboxes { id: lockbox-id })
+                ERR_LOCKBOX_NOT_FOUND
+            ))
+            (inheritance-config (unwrap! (map-get? inheritance-configs { lockbox-id: lockbox-id })
+                ERR_INHERITANCE_NOT_FOUND
+            ))
+        )
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (update-owner-activity tx-sender)
+        (map-delete inheritance-configs { lockbox-id: lockbox-id })
+        (ok true)
+    )
+)
+
+(define-read-only (get-inheritance-config (lockbox-id uint))
+    (map-get? inheritance-configs { lockbox-id: lockbox-id })
+)
+
+(define-read-only (get-inheritance-status (lockbox-id uint))
+    (let (
+            (lockbox (map-get? lockboxes { id: lockbox-id }))
+            (inheritance-config (map-get? inheritance-configs { lockbox-id: lockbox-id }))
+        )
+        (match inheritance-config
+            some-config (match lockbox
+                some-lockbox (let (
+                        (activity-record (map-get? owner-activity { owner: (get owner some-lockbox) }))
+                        (current-height burn-block-height)
+                        (last-activity (match activity-record
+                            some-activity (get last-activity-height some-activity)
+                            (get last-activity-height some-config)
+                        ))
+                        (remaining-blocks (if (>= current-height
+                                (+ last-activity
+                                    (get inactivity-period some-config)
+                                ))
+                            u0
+                            (-
+                                (+ last-activity
+                                    (get inactivity-period some-config)
+                                )
+                                current-height
+                            )
+                        ))
+                    )
+                    (ok {
+                        has-inheritance: true,
+                        beneficiary: (get beneficiary some-config),
+                        remaining-blocks: remaining-blocks,
+                        inheritance-percentage: (get inheritance-percentage some-config),
+                        can-claim: (is-eq remaining-blocks u0),
+                    })
+                )
+                (err ERR_LOCKBOX_NOT_FOUND)
+            )
+            (ok {
+                has-inheritance: false,
+                beneficiary: 'SP000000000000000000002Q6VF78,
+                remaining-blocks: u0,
+                inheritance-percentage: u0,
+                can-claim: false,
+            })
+        )
+    )
+)
+
+(define-constant ERR_NFT_ACCESS_NOT_FOUND (err u120))
+(define-constant ERR_INVALID_NFT_ID (err u121))
+(define-constant ERR_NFT_ACCESS_EXPIRED (err u122))
+(define-constant ERR_NFT_MINT_LIMIT_REACHED (err u123))
+(define-constant ERR_NOT_NFT_HOLDER (err u124))
+
+(define-non-fungible-token lockbox-access-key uint)
+
+(define-data-var next-nft-id uint u1)
+(define-data-var total-minted uint u0)
+
+(define-map nft-access-configs
+    { nft-id: uint }
+    {
+        lockbox-id: uint,
+        holder: principal,
+        permissions: uint,
+        expires-height: (optional uint),
+        mint-height: uint,
+        is-transferable: bool,
+        access-count: uint,
+        max-uses: (optional uint),
+    }
+)
+
+(define-map lockbox-nft-configs
+    { lockbox-id: uint }
+    {
+        max-nft-supply: uint,
+        current-minted: uint,
+        mint-price: uint,
+        default-permissions: uint,
+        default-duration: (optional uint),
+        royalty-percentage: uint,
+    }
+)
+
+(define-public (setup-nft-access
+        (lockbox-id uint)
+        (max-supply uint)
+        (mint-price uint)
+        (default-permissions uint)
+        (default-duration (optional uint))
+        (royalty-percentage uint)
+    )
+    (let ((lockbox (unwrap! (map-get? lockboxes { id: lockbox-id }) ERR_LOCKBOX_NOT_FOUND)))
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts! (> max-supply u0) ERR_INVALID_DURATION)
+        (asserts! (> default-permissions u0) ERR_INVALID_DELEGATION)
+        (asserts! (<= default-permissions u7) ERR_INVALID_DELEGATION)
+        (asserts! (<= royalty-percentage u25) ERR_INVALID_TIME)
+        (map-set lockbox-nft-configs { lockbox-id: lockbox-id } {
+            max-nft-supply: max-supply,
+            current-minted: u0,
+            mint-price: mint-price,
+            default-permissions: default-permissions,
+            default-duration: default-duration,
+            royalty-percentage: royalty-percentage,
+        })
+        (ok true)
+    )
+)
+
+(define-public (mint-access-nft
+        (lockbox-id uint)
+        (recipient principal)
+        (custom-permissions (optional uint))
+        (custom-duration (optional uint))
+        (max-uses (optional uint))
+        (is-transferable bool)
+    )
+    (let (
+            (lockbox (unwrap! (map-get? lockboxes { id: lockbox-id })
+                ERR_LOCKBOX_NOT_FOUND
+            ))
+            (nft-config (unwrap! (map-get? lockbox-nft-configs { lockbox-id: lockbox-id })
+                ERR_NFT_ACCESS_NOT_FOUND
+            ))
+            (nft-id (var-get next-nft-id))
+            (current-height burn-block-height)
+        )
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts!
+            (< (get current-minted nft-config) (get max-nft-supply nft-config))
+            ERR_NFT_MINT_LIMIT_REACHED
+        )
+        (asserts! (> (get mint-price nft-config) u0) ERR_INSUFFICIENT_FUNDS)
+        (try! (stx-transfer? (get mint-price nft-config) tx-sender (get owner lockbox)))
+        (try! (nft-mint? lockbox-access-key nft-id recipient))
+        (let (
+                (permissions (default-to (get default-permissions nft-config)
+                    custom-permissions
+                ))
+                (expires-height (match custom-duration
+                    some-duration (some (+ current-height some-duration))
+                    (match (get default-duration nft-config)
+                        some-default (some (+ current-height some-default))
+                        none
+                    )
+                ))
+            )
+            (map-set nft-access-configs { nft-id: nft-id } {
+                lockbox-id: lockbox-id,
+                holder: recipient,
+                permissions: permissions,
+                expires-height: expires-height,
+                mint-height: current-height,
+                is-transferable: is-transferable,
+                access-count: u0,
+                max-uses: max-uses,
+            })
+            (map-set lockbox-nft-configs { lockbox-id: lockbox-id }
+                (merge nft-config { current-minted: (+ (get current-minted nft-config) u1) })
+            )
+            (var-set next-nft-id (+ nft-id u1))
+            (var-set total-minted (+ (var-get total-minted) u1))
+            (ok nft-id)
+        )
+    )
+)
+
+(define-public (use-nft-access (nft-id uint))
+    (let (
+            (nft-config (unwrap! (map-get? nft-access-configs { nft-id: nft-id })
+                ERR_NFT_ACCESS_NOT_FOUND
+            ))
+            (current-height burn-block-height)
+        )
+        (asserts!
+            (is-eq (some tx-sender) (nft-get-owner? lockbox-access-key nft-id))
+            ERR_NOT_NFT_HOLDER
+        )
+        (match (get expires-height nft-config)
+            some-expiry (asserts! (< current-height some-expiry) ERR_NFT_ACCESS_EXPIRED)
+            true
+        )
+        (match (get max-uses nft-config)
+            some-max (asserts! (< (get access-count nft-config) some-max)
+                ERR_NFT_ACCESS_EXPIRED
+            )
+            true
+        )
+        (map-set nft-access-configs { nft-id: nft-id }
+            (merge nft-config { access-count: (+ (get access-count nft-config) u1) })
+        )
+        (ok (get lockbox-id nft-config))
+    )
+)
+
+(define-public (transfer-access-nft
+        (nft-id uint)
+        (recipient principal)
+    )
+    (let ((nft-config (unwrap! (map-get? nft-access-configs { nft-id: nft-id })
+            ERR_NFT_ACCESS_NOT_FOUND
+        )))
+        (asserts!
+            (is-eq (some tx-sender) (nft-get-owner? lockbox-access-key nft-id))
+            ERR_NOT_NFT_HOLDER
+        )
+        (asserts! (get is-transferable nft-config) ERR_NOT_AUTHORIZED)
+        (try! (nft-transfer? lockbox-access-key nft-id tx-sender recipient))
+        (map-set nft-access-configs { nft-id: nft-id }
+            (merge nft-config { holder: recipient })
+        )
+        (ok true)
+    )
+)
+
+(define-public (revoke-access-nft (nft-id uint))
+    (let (
+            (nft-config (unwrap! (map-get? nft-access-configs { nft-id: nft-id })
+                ERR_NFT_ACCESS_NOT_FOUND
+            ))
+            (lockbox (unwrap! (map-get? lockboxes { id: (get lockbox-id nft-config) })
+                ERR_LOCKBOX_NOT_FOUND
+            ))
+        )
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (try! (nft-burn? lockbox-access-key nft-id
+            (unwrap! (nft-get-owner? lockbox-access-key nft-id)
+                ERR_NOT_NFT_HOLDER
+            )))
+        (map-delete nft-access-configs { nft-id: nft-id })
+        (ok true)
+    )
+)
+
+(define-private (has-nft-permission
+        (lockbox-id uint)
+        (user principal)
+        (permission uint)
+    )
+    (let ((user-nfts (get-user-nfts user)))
+        (fold check-nft-permission user-nfts false)
+    )
+)
+
+(define-private (check-nft-permission
+        (nft-id uint)
+        (already-has-perm bool)
+    )
+    (if already-has-perm
+        true
+        (match (map-get? nft-access-configs { nft-id: nft-id })
+            some-config (let (
+                    (current-height burn-block-height)
+                    (is-valid-time (match (get expires-height some-config)
+                        some-expiry (< current-height some-expiry)
+                        true
+                    ))
+                    (is-valid-uses (match (get max-uses some-config)
+                        some-max (< (get access-count some-config) some-max)
+                        true
+                    ))
+                )
+                (and is-valid-time is-valid-uses)
+            )
+            false
+        )
+    )
+)
+
+(define-private (get-user-nfts (user principal))
+    (list u1 u2 u3 u4 u5)
+)
+
+(define-read-only (get-nft-access-config (nft-id uint))
+    (map-get? nft-access-configs { nft-id: nft-id })
+)
+
+(define-read-only (get-lockbox-nft-config (lockbox-id uint))
+    (map-get? lockbox-nft-configs { lockbox-id: lockbox-id })
+)
+
+(define-read-only (get-nft-stats)
+    (ok {
+        total-minted: (var-get total-minted),
+        next-id: (var-get next-nft-id),
+    })
+)
+
+(define-read-only (can-use-nft-access (nft-id uint))
+    (match (map-get? nft-access-configs { nft-id: nft-id })
+        some-config (let (
+                (current-height burn-block-height)
+                (is-valid-time (match (get expires-height some-config)
+                    some-expiry (< current-height some-expiry)
+                    true
+                ))
+                (is-valid-uses (match (get max-uses some-config)
+                    some-max (< (get access-count some-config) some-max)
+                    true
+                ))
+            )
+            (ok (and is-valid-time is-valid-uses))
+        )
+        (ok false)
+    )
 )
