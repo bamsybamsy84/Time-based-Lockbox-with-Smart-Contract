@@ -1186,3 +1186,338 @@
         (ok false)
     )
 )
+
+(define-constant ERR_DISTRIBUTION_EXISTS (err u125))
+(define-constant ERR_DISTRIBUTION_NOT_FOUND (err u126))
+(define-constant ERR_INVALID_PERCENTAGE (err u127))
+(define-constant ERR_PERCENTAGE_MISMATCH (err u128))
+(define-constant ERR_TOO_MANY_BENEFICIARIES (err u129))
+(define-constant ERR_DISTRIBUTION_ALREADY_EXECUTED (err u130))
+(define-constant ERR_MINIMUM_AMOUNT_NOT_MET (err u131))
+
+(define-map distribution-plans
+    { lockbox-id: uint }
+    {
+        beneficiaries: (list 10 principal),
+        percentages: (list 10 uint),
+        minimum-amount: uint,
+        auto-execute: bool,
+        is-executed: bool,
+        execution-height: (optional uint),
+    }
+)
+
+(define-map beneficiary-claims
+    {
+        lockbox-id: uint,
+        beneficiary: principal,
+    }
+    {
+        claimed-amount: uint,
+        claim-height: uint,
+        is-claimed: bool,
+    }
+)
+
+(define-public (setup-distribution-plan
+        (lockbox-id uint)
+        (beneficiaries (list 10 principal))
+        (percentages (list 10 uint))
+        (minimum-amount uint)
+        (auto-execute bool)
+    )
+    (let (
+            (lockbox (unwrap! (map-get? lockboxes { id: lockbox-id })
+                ERR_LOCKBOX_NOT_FOUND
+            ))
+            (total-percentage (fold + percentages u0))
+        )
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts!
+            (is-none (map-get? distribution-plans { lockbox-id: lockbox-id }))
+            ERR_DISTRIBUTION_EXISTS
+        )
+        (asserts! (is-eq (len beneficiaries) (len percentages))
+            ERR_PERCENTAGE_MISMATCH
+        )
+        (asserts! (> (len beneficiaries) u0) ERR_INVALID_PERCENTAGE)
+        (asserts! (<= (len beneficiaries) u10) ERR_TOO_MANY_BENEFICIARIES)
+        (asserts! (is-eq total-percentage u100) ERR_INVALID_PERCENTAGE)
+        (map-set distribution-plans { lockbox-id: lockbox-id } {
+            beneficiaries: beneficiaries,
+            percentages: percentages,
+            minimum-amount: minimum-amount,
+            auto-execute: auto-execute,
+            is-executed: false,
+            execution-height: none,
+        })
+        (ok true)
+    )
+)
+
+(define-public (execute-distribution (lockbox-id uint))
+    (let (
+            (lockbox (unwrap! (map-get? lockboxes { id: lockbox-id })
+                ERR_LOCKBOX_NOT_FOUND
+            ))
+            (distribution (unwrap! (map-get? distribution-plans { lockbox-id: lockbox-id })
+                ERR_DISTRIBUTION_NOT_FOUND
+            ))
+            (current-height burn-block-height)
+            (total-amount (get deposit-amount lockbox))
+        )
+        (asserts! (>= current-height (get unlock-height lockbox))
+            ERR_LOCKBOX_LOCKED
+        )
+        (asserts! (not (get is-executed distribution))
+            ERR_DISTRIBUTION_ALREADY_EXECUTED
+        )
+        (asserts! (>= total-amount (get minimum-amount distribution))
+            ERR_MINIMUM_AMOUNT_NOT_MET
+        )
+        (asserts!
+            (or
+                (is-eq tx-sender (get owner lockbox))
+                (get auto-execute distribution)
+            )
+            ERR_NOT_AUTHORIZED
+        )
+        (try! (distribute-to-beneficiaries lockbox-id (get beneficiaries distribution)
+            (get percentages distribution) total-amount
+        ))
+        (map-set distribution-plans { lockbox-id: lockbox-id }
+            (merge distribution {
+                is-executed: true,
+                execution-height: (some current-height),
+            })
+        )
+        (map-set lockboxes { id: lockbox-id }
+            (merge lockbox { deposit-amount: u0 })
+        )
+        (ok true)
+    )
+)
+
+(define-private (distribute-to-beneficiaries
+        (lockbox-id uint)
+        (beneficiaries (list 10 principal))
+        (percentages (list 10 uint))
+        (total-amount uint)
+    )
+    (let ((distribution-data {
+            lockbox-id: lockbox-id,
+            total-amount: total-amount,
+            index: u0,
+        }))
+        (fold process-beneficiary-distribution (zip beneficiaries percentages)
+            (ok distribution-data)
+        )
+    )
+)
+
+(define-private (process-beneficiary-distribution
+        (beneficiary-data {
+            beneficiary: principal,
+            percentage: uint,
+        })
+        (previous-result (response {
+            lockbox-id: uint,
+            total-amount: uint,
+            index: uint,
+        }
+            uint
+        ))
+    )
+    (match previous-result
+        ok-data (let (
+                (amount-to-send (/
+                    (* (get total-amount ok-data)
+                        (get percentage beneficiary-data)
+                    )
+                    u100
+                ))
+                (current-height burn-block-height)
+            )
+            (match (as-contract (stx-transfer? amount-to-send tx-sender
+                (get beneficiary beneficiary-data)
+            ))
+                success (begin
+                    (map-set beneficiary-claims {
+                        lockbox-id: (get lockbox-id ok-data),
+                        beneficiary: (get beneficiary beneficiary-data),
+                    } {
+                        claimed-amount: amount-to-send,
+                        claim-height: current-height,
+                        is-claimed: true,
+                    })
+                    (ok (merge ok-data { index: (+ (get index ok-data) u1) }))
+                )
+                error (err error)
+            )
+        )
+        err-val (err err-val)
+    )
+)
+
+(define-private (zip
+        (beneficiaries (list 10 principal))
+        (percentages (list 10 uint))
+    )
+    (let (
+            (len-ben (len beneficiaries))
+            (len-per (len percentages))
+        )
+        (if (is-eq len-ben len-per)
+            (map create-pair beneficiaries percentages)
+            (list)
+        )
+    )
+)
+
+(define-private (create-pair
+        (beneficiary principal)
+        (percentage uint)
+    )
+    {
+        beneficiary: beneficiary,
+        percentage: percentage,
+    }
+)
+
+(define-public (update-distribution-plan
+        (lockbox-id uint)
+        (beneficiaries (list 10 principal))
+        (percentages (list 10 uint))
+        (minimum-amount uint)
+    )
+    (let (
+            (lockbox (unwrap! (map-get? lockboxes { id: lockbox-id })
+                ERR_LOCKBOX_NOT_FOUND
+            ))
+            (distribution (unwrap! (map-get? distribution-plans { lockbox-id: lockbox-id })
+                ERR_DISTRIBUTION_NOT_FOUND
+            ))
+            (total-percentage (fold + percentages u0))
+        )
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts! (not (get is-executed distribution))
+            ERR_DISTRIBUTION_ALREADY_EXECUTED
+        )
+        (asserts! (is-eq (len beneficiaries) (len percentages))
+            ERR_PERCENTAGE_MISMATCH
+        )
+        (asserts! (> (len beneficiaries) u0) ERR_INVALID_PERCENTAGE)
+        (asserts! (<= (len beneficiaries) u10) ERR_TOO_MANY_BENEFICIARIES)
+        (asserts! (is-eq total-percentage u100) ERR_INVALID_PERCENTAGE)
+        (map-set distribution-plans { lockbox-id: lockbox-id }
+            (merge distribution {
+                beneficiaries: beneficiaries,
+                percentages: percentages,
+                minimum-amount: minimum-amount,
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (cancel-distribution-plan (lockbox-id uint))
+    (let (
+            (lockbox (unwrap! (map-get? lockboxes { id: lockbox-id })
+                ERR_LOCKBOX_NOT_FOUND
+            ))
+            (distribution (unwrap! (map-get? distribution-plans { lockbox-id: lockbox-id })
+                ERR_DISTRIBUTION_NOT_FOUND
+            ))
+        )
+        (asserts! (is-eq tx-sender (get owner lockbox)) ERR_NOT_AUTHORIZED)
+        (asserts! (not (get is-executed distribution))
+            ERR_DISTRIBUTION_ALREADY_EXECUTED
+        )
+        (map-delete distribution-plans { lockbox-id: lockbox-id })
+        (ok true)
+    )
+)
+
+(define-read-only (get-distribution-plan (lockbox-id uint))
+    (map-get? distribution-plans { lockbox-id: lockbox-id })
+)
+
+(define-read-only (get-beneficiary-claim
+        (lockbox-id uint)
+        (beneficiary principal)
+    )
+    (map-get? beneficiary-claims {
+        lockbox-id: lockbox-id,
+        beneficiary: beneficiary,
+    })
+)
+
+(define-read-only (calculate-beneficiary-share
+        (lockbox-id uint)
+        (beneficiary principal)
+    )
+    (match (map-get? distribution-plans { lockbox-id: lockbox-id })
+        some-distribution (match (map-get? lockboxes { id: lockbox-id })
+            some-lockbox (let (
+                    (beneficiary-list (get beneficiaries some-distribution))
+                    (percentage-list (get percentages some-distribution))
+                    (beneficiary-index (index-of beneficiary-list beneficiary))
+                )
+                (match beneficiary-index
+                    some-index (match (element-at percentage-list some-index)
+                        some-percentage (ok {
+                            percentage: some-percentage,
+                            share-amount: (/
+                                (* (get deposit-amount some-lockbox)
+                                    some-percentage
+                                )
+                                u100
+                            ),
+                            total-amount: (get deposit-amount some-lockbox),
+                        })
+                        (err ERR_INVALID_PERCENTAGE)
+                    )
+                    (err ERR_NOT_AUTHORIZED)
+                )
+            )
+            (err ERR_LOCKBOX_NOT_FOUND)
+        )
+        (err ERR_DISTRIBUTION_NOT_FOUND)
+    )
+)
+
+(define-read-only (get-distribution-status (lockbox-id uint))
+    (match (map-get? distribution-plans { lockbox-id: lockbox-id })
+        some-distribution (match (map-get? lockboxes { id: lockbox-id })
+            some-lockbox (let (
+                    (current-height burn-block-height)
+                    (is-unlocked (>= current-height (get unlock-height some-lockbox)))
+                    (has-minimum (>= (get deposit-amount some-lockbox)
+                        (get minimum-amount some-distribution)
+                    ))
+                )
+                (ok {
+                    has-plan: true,
+                    is-executed: (get is-executed some-distribution),
+                    can-execute: (and
+                        is-unlocked
+                        has-minimum
+                        (not (get is-executed some-distribution))
+                    ),
+                    total-beneficiaries: (len (get beneficiaries some-distribution)),
+                    minimum-amount: (get minimum-amount some-distribution),
+                    current-amount: (get deposit-amount some-lockbox),
+                })
+            )
+            (err ERR_LOCKBOX_NOT_FOUND)
+        )
+        (ok {
+            has-plan: false,
+            is-executed: false,
+            can-execute: false,
+            total-beneficiaries: u0,
+            minimum-amount: u0,
+            current-amount: u0,
+        })
+    )
+)
