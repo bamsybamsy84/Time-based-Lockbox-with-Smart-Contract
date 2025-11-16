@@ -1521,3 +1521,51 @@
         })
     )
 )
+
+(define-read-only (get-lockbox-dashboard (lockbox-id uint))
+    (let (
+            (lockbox (map-get? lockboxes { id: lockbox-id }))
+            (recovery-config (map-get? recovery-configs { lockbox-id: lockbox-id }))
+            (recovery-request (map-get? recovery-requests { lockbox-id: lockbox-id }))
+            (inheritance-config (map-get? inheritance-configs { lockbox-id: lockbox-id }))
+            (distribution (map-get? distribution-plans { lockbox-id: lockbox-id }))
+            (nft-config (map-get? lockbox-nft-configs { lockbox-id: lockbox-id }))
+            (current-height burn-block-height)
+        )
+        (match lockbox
+            some-lockbox (ok {
+                core: {
+                    owner: (get owner some-lockbox),
+                    is-active: (get is-active some-lockbox),
+                    deposit-amount: (get deposit-amount some-lockbox),
+                    unlock-height: (get unlock-height some-lockbox),
+                    current-height: current-height,
+                },
+                recovery: {
+                    has-config: (is-some recovery-config),
+                    has-active-request: (is-some recovery-request),
+                },
+                inheritance: { has-inheritance: (is-some inheritance-config) },
+                distribution: {
+                    has-plan: (is-some distribution),
+                    is-executed: (match distribution
+                        some-distribution (get is-executed some-distribution)
+                        false
+                    ),
+                },
+                nft-access: {
+                    has-nft-config: (is-some nft-config),
+                    max-supply: (match nft-config
+                        some-nft (get max-nft-supply some-nft)
+                        u0
+                    ),
+                    current-minted: (match nft-config
+                        some-nft (get current-minted some-nft)
+                        u0
+                    ),
+                },
+            })
+            (err ERR_LOCKBOX_NOT_FOUND)
+        )
+    )
+)
